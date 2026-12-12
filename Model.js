@@ -47,8 +47,15 @@ function batteryDetail(battery) {
   if (!battery) return "No battery reporting"
   var text = batteryText(battery)
   var status = String(battery.status || "")
-  if (!status || status === "unknown") return text
-  return text + " · " + plain(status)
+  var parts = []
+  // batteryText already falls back to the status when there is no level;
+  // don't print it twice in that case.
+  if (status && status !== "unknown" && plain(status) !== text) parts.push(plain(status))
+  // Coarse-step devices report 50% until they cross the next level (20%):
+  // naming the step keeps a correct-but-quantized reading from looking stuck.
+  if (battery.next_level !== null && battery.next_level !== undefined)
+    parts.push("next step " + Math.round(Number(battery.next_level)) + "%")
+  return parts.length ? text + " · " + parts.join(" · ") : text
 }
 
 // Devices that report a battery, weakest first — the bar shows the one most
