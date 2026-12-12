@@ -1,4 +1,9 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3
+# Pinned to the system interpreter on purpose: Arch installs solaar's
+# logitech_receiver for /usr/bin/python3, while an `env python3` shebang
+# resolves to whatever version manager (mise, pyenv) shadows PATH first —
+# those interpreters cannot import logitech_receiver and the daemon and CLI
+# die silently. Omarchy is Arch-only, so the absolute path always exists.
 """Read and control Logitech devices through solaar's HID++ library.
 
 The Omarchy shell plugin drives this; it is also pleasant to use by hand:
@@ -53,7 +58,9 @@ try:
     from solaar.cli.config import select_toggle
 except Exception as exc:  # pragma: no cover - only when solaar is absent
     print(json.dumps({"ok": False, "error": f"solaar is not available: {exc}"}))
-    sys.exit(0)
+    # Non-zero so systemd's Restart=on-failure and shell callers see the
+    # death; exiting 0 here made a missing solaar look like a clean stop.
+    sys.exit(1)
 
 try:
     from logitech_receiver import rgb_power
@@ -313,6 +320,30 @@ def discover():
 
     keep = list(best.values())
 
+    # One physical device can still enumerate twice under names that do not
+    # prefix-match: a K860 shows as "ERGO K860 for Business" (online) plus a
+    # ghost "ERGO 860B" receiver slot — same unit serial, battery always
+    # None. The slug fold above cannot merge those, so fold by serial next,
+    # preferring the entry that actually answers.
+    def serial_rank(entry):
+        return (1 if entry["settings"] else 0,
+                1 if getattr(entry["dev"], "online", False) else 0,
+                1 if entry["via"] == "USB" else 0)
+
+    by_serial = {}
+    unique = []
+    for entry in keep:
+        serial = str(getattr(entry["dev"], "serial", "") or "")
+        if serial and serial in by_serial:
+            kept = unique[by_serial[serial]]
+            if serial_rank(entry) > serial_rank(kept):
+                unique[by_serial[serial]] = entry
+            continue
+        if serial:
+            by_serial[serial] = len(unique)
+        unique.append(entry)
+    keep = unique
+
     seen = {}
     for entry in keep:
         base = slugify(entry["dev"].name) or "device"
@@ -388,6 +419,15 @@ def battery_of(dev):
     if battery is None:
         return None
     level = getattr(battery, "level", None)
+    # BATTERY_STATUS devices (e.g. MX Vertical) only report coarse steps —
+    # 50% with next_level 20 means "still above 20, not yet at the next
+    # step down". Passing it through lets the panel say so instead of
+    # looking frozen at one round number for weeks.
+    next_level = getattr(battery, "next_level", None)
+    try:
+        next_level = int(next_level)
+    except (TypeError, ValueError):
+        next_level = None
     status = getattr(battery, "status", None)
     status_name = getattr(status, "name", str(status) if status else "")
     label = BATTERY_STATUS_LABELS.get(status_name, status_name.lower().replace("_", " "))
@@ -401,6 +441,7 @@ def battery_of(dev):
         return None
     return {
         "level": level,
+        "next_level": next_level,
         "status": label or "unknown",
         "charging": label == "charging",
         "low": level is not None and level <= 20 and label != "charging",
